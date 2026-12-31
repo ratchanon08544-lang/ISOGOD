@@ -1,0 +1,305 @@
+-- LocalScript: FPS Booster (Grey Clay + Defense VFX Cleaner)
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local CLEAN_INTERVAL = 0.5
+local BATCH_SIZE = 160
+local GREY_COLOR = Color3.fromRGB(155, 160, 168)
+
+local isBoosted = false
+local loopRunning = false
+local savedLighting = {}
+local savedParts = {} -- [part] = { Material, Color, CastShadow, TextureID }
+local liveConnections = {}
+
+local function backupLighting()
+	if next(savedLighting) ~= nil then return end
+	savedLighting = {
+		GlobalShadows = Lighting.GlobalShadows,
+		Brightness = Lighting.Brightness,
+		ClockTime = Lighting.ClockTime,
+		Ambient = Lighting.Ambient,
+		OutdoorAmbient = Lighting.OutdoorAmbient,
+		FogEnd = Lighting.FogEnd,
+		FogStart = Lighting.FogStart,
+		EnvironmentSpecularScale = Lighting.EnvironmentSpecularScale,
+		EnvironmentDiffuseScale = Lighting.EnvironmentDiffuseScale,
+	}
+end
+
+-- UI
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "FPSBoosterUI"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = playerGui
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.fromOffset(224, 118)
+mainFrame.Position = UDim2.new(0, 16, 0.5, -59)
+mainFrame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.Parent = screenGui
+
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 12)
+
+local stroke = Instance.new("UIStroke", mainFrame)
+stroke.Color = Color3.fromRGB(65, 72, 92)
+stroke.Thickness = 1
+
+local fpsLabel = Instance.new("TextLabel")
+fpsLabel.Size = UDim2.new(1, -20, 0, 38)
+fpsLabel.Position = UDim2.fromOffset(10, 10)
+fpsLabel.BackgroundTransparency = 1
+fpsLabel.Font = Enum.Font.GothamBold
+fpsLabel.TextSize = 22
+fpsLabel.TextXAlignment = Enum.TextXAlignment.Left
+fpsLabel.TextColor3 = Color3.fromRGB(80, 250, 140)
+fpsLabel.Text = "FPS: --"
+fpsLabel.Parent = mainFrame
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -20, 0, 18)
+statusLabel.Position = UDim2.fromOffset(10, 44)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 12
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.TextColor3 = Color3.fromRGB(170, 178, 196)
+statusLabel.Text = "Status: Normal"
+statusLabel.Parent = mainFrame
+
+local boostBtn = Instance.new("TextButton")
+boostBtn.Size = UDim2.new(1, -20, 0, 38)
+boostBtn.Position = UDim2.fromOffset(10, 68)
+boostBtn.BackgroundColor3 = Color3.fromRGB(46, 125, 246)
+boostBtn.Font = Enum.Font.GothamBold
+boostBtn.TextSize = 14
+boostBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+boostBtn.Text = "BOOST FPS: OFF"
+boostBtn.Parent = mainFrame
+
+Instance.new("UICorner", boostBtn).CornerRadius = UDim.new(0, 8)
+
+-- แสงสว่างนวลแบบดินน้ำมันสีเทา
+local function applyLightingBoost()
+	backupLighting()
+	pcall(function()
+		Lighting.GlobalShadows = false
+		Lighting.FogStart = 1e6
+		Lighting.FogEnd = 1e6
+		Lighting.EnvironmentSpecularScale = 0
+		Lighting.EnvironmentDiffuseScale = 0
+
+		local isNight = Lighting.ClockTime < 6 or Lighting.ClockTime > 18
+		Lighting.Ambient = isNight and Color3.fromRGB(175, 182, 195) or Color3.fromRGB(165, 170, 178)
+		Lighting.OutdoorAmbient = isNight and Color3.fromRGB(190, 198, 212) or Color3.fromRGB(182, 188, 198)
+		Lighting.Brightness = isNight and 3.0 or 2.0
+
+		for _, obj in ipairs(Lighting:GetChildren()) do
+			if obj:IsA("PostEffect")
+				or obj:IsA("Atmosphere")
+				or obj:IsA("Clouds") then
+				pcall(function() obj:Destroy() end)
+			end
+		end
+	end)
+end
+
+local function restoreLighting()
+	if next(savedLighting) == nil then return end
+	pcall(function()
+		Lighting.GlobalShadows = savedLighting.GlobalShadows
+		Lighting.Brightness = savedLighting.Brightness
+		Lighting.ClockTime = savedLighting.ClockTime
+		Lighting.Ambient = savedLighting.Ambient
+		Lighting.OutdoorAmbient = savedLighting.OutdoorAmbient
+		Lighting.FogEnd = savedLighting.FogEnd
+		Lighting.FogStart = savedLighting.FogStart
+		Lighting.EnvironmentSpecularScale = savedLighting.EnvironmentSpecularScale
+		Lighting.EnvironmentDiffuseScale = savedLighting.EnvironmentDiffuseScale
+	end)
+end
+
+-- ตรวจจับเอฟเฟคของแมพทั่วไป + แนวดีเฟ็นซ์ (ออร่า/วงรัศมี/กระสุน/ป้ายลอย)
+local function isDefenseOrVfx(obj)
+	return obj:IsA("ParticleEmitter")
+		or obj:IsA("Trail")
+		or obj:IsA("Beam")
+		or obj:IsA("Fire")
+		or obj:IsA("Smoke")
+		or obj:IsA("Sparkles")
+		or obj:IsA("Explosion")
+		or obj:IsA("Decal")
+		or obj:IsA("Texture")
+		or obj:IsA("PointLight")
+		or obj:IsA("SpotLight")
+		or obj:IsA("SurfaceLight")
+		or obj:IsA("Highlight")
+		or obj:IsA("SelectionBox")
+		or obj:IsA("BillboardGui")
+		or obj:IsA("SurfaceGui")
+end
+
+local function optimizeInstance(obj)
+	if not isBoosted then return end
+
+	-- ลบ/ปิดเอฟเฟคทุกชนิด (ยกเว้น GUI ของผู้เล่นเอง)
+	if isDefenseOrVfx(obj) then
+		if obj:IsDescendantOf(playerGui) then
+			return
+		end
+		pcall(function()
+			if obj:IsA("ParticleEmitter") or obj:IsA("Beam") or obj:IsA("Trail")
+				or obj:IsA("Fire") or obj:IsA("Smoke") or obj:IsA("Sparkles")
+				or obj:IsA("BillboardGui") or obj:IsA("SurfaceGui") then
+				obj.Enabled = false
+			end
+			obj:Destroy()
+		end)
+		return
+	end
+
+	-- ปรับทุกชิ้นส่วน (รวมตัวละคร/ยูนิต/ป้อม) ให้เป็นสีเทาดินน้ำมัน
+	if obj:IsA("BasePart") then
+		pcall(function()
+			if savedParts[obj] == nil then
+				savedParts[obj] = {
+					Material = obj.Material,
+					Color = obj.Color,
+					CastShadow = obj.CastShadow,
+					TextureID = obj:IsA("MeshPart") and obj.TextureID or nil,
+				}
+			end
+			obj.Material = Enum.Material.SmoothPlastic
+			obj.Color = GREY_COLOR
+			obj.CastShadow = false
+			if obj:IsA("MeshPart") then
+				obj.TextureID = ""
+			end
+		end)
+	end
+end
+
+local function hookLiveContainers()
+	for _, conn in ipairs(liveConnections) do
+		conn:Disconnect()
+	end
+	table.clear(liveConnections)
+
+	local targets = { Workspace }
+	local cam = Workspace.CurrentCamera
+	if cam then
+		table.insert(targets, cam)
+	end
+
+	for _, root in ipairs(targets) do
+		table.insert(liveConnections, root.DescendantAdded:Connect(function(desc)
+			if isBoosted then
+				optimizeInstance(desc)
+			end
+		end))
+	end
+end
+
+local function unhookLiveContainers()
+	for _, conn in ipairs(liveConnections) do
+		conn:Disconnect()
+	end
+	table.clear(liveConnections)
+end
+
+local function startBoostLoop()
+	if loopRunning then return end
+	loopRunning = true
+	hookLiveContainers()
+
+	task.spawn(function()
+		while isBoosted do
+			applyLightingBoost()
+
+			local queue = Workspace:GetDescendants()
+			local cam = Workspace.CurrentCamera
+			if cam then
+				for _, item in ipairs(cam:GetDescendants()) do
+					table.insert(queue, item)
+				end
+			end
+
+			for i = 1, #queue do
+				if not isBoosted then break end
+				optimizeInstance(queue[i])
+				if i % BATCH_SIZE == 0 then
+					RunService.Heartbeat:Wait()
+				end
+			end
+
+			task.wait(CLEAN_INTERVAL)
+		end
+		unhookLiveContainers()
+		loopRunning = false
+	end)
+end
+
+boostBtn.MouseButton1Click:Connect(function()
+	isBoosted = not isBoosted
+
+	if isBoosted then
+		boostBtn.Text = "BOOST FPS: ON"
+		boostBtn.BackgroundColor3 = Color3.fromRGB(34, 197, 94)
+		statusLabel.Text = "Status: Grey + VFX Clean (0.5s)"
+		startBoostLoop()
+	else
+		boostBtn.Text = "BOOST FPS: OFF"
+		boostBtn.BackgroundColor3 = Color3.fromRGB(46, 125, 246)
+		statusLabel.Text = "Status: Restoring..."
+		unhookLiveContainers()
+		restoreLighting()
+
+		task.spawn(function()
+			local count = 0
+			for part, data in pairs(savedParts) do
+				if part and part.Parent then
+					pcall(function()
+						part.Material = data.Material
+						part.Color = data.Color
+						part.CastShadow = data.CastShadow
+						if data.TextureID ~= nil and part:IsA("MeshPart") then
+							part.TextureID = data.TextureID
+						end
+					end)
+				end
+				savedParts[part] = nil
+				count += 1
+				if count % BATCH_SIZE == 0 then
+					RunService.Heartbeat:Wait()
+				end
+			end
+			statusLabel.Text = "Status: Normal"
+		end)
+	end
+end)
+
+local smoothedFps = 60
+RunService.RenderStepped:Connect(function(dt)
+	if dt <= 0 then return end
+	local rawFps = 1 / dt
+	smoothedFps = smoothedFps * 0.9 + rawFps * 0.1
+	local fpsInt = math.floor(smoothedFps + 0.5)
+
+	fpsLabel.Text = string.format("FPS: %d", fpsInt)
+	if fpsInt >= 55 then
+		fpsLabel.TextColor3 = Color3.fromRGB(80, 250, 140)
+	elseif fpsInt >= 30 then
+		fpsLabel.TextColor3 = Color3.fromRGB(250, 204, 21)
+	else
+		fpsLabel.TextColor3 = Color3.fromRGB(248, 113, 113)
+	end
+end)
